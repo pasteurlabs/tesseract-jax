@@ -6,7 +6,7 @@ annotated-types==0.8.0
     # via pydantic
 certifi==2026.11.20
     # via requests
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
     # via requests
 colorama==0.4.6 ; sys_platform == 'win32'
     # via typer
@@ -39,7 +39,7 @@ opt-einsum==3.4.0
     # via jax
 orjson==3.13.0
     # via tesseract-core
-packaging==26.3
+packaging==26.4
     # via
     #   tesseract-core
     #   tesseract-jax
