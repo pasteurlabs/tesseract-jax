@@ -10,7 +10,7 @@ charset-normalizer==3.5.3
     # via requests
 colorama==0.4.6 ; sys_platform == 'win32'
     # via typer
-idna==3.21
+idna==3.22
     # via requests
 jax==0.12.1
     # via tesseract-jax
@@ -43,7 +43,7 @@ packaging==26.4
     # via
     #   tesseract-core
     #   tesseract-jax
-pip==26.3
+pip==26.3.1
     # via tesseract-core
 pybase64==1.5.2
     # via tesseract-core
