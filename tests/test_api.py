@@ -934,6 +934,37 @@ def test_gather_tesseract_integer_io(gather_tess):
 
 
 @pytest.mark.parametrize("use_jit", [True, False])
+def test_nondiff_output_into_nondiff_input(gather_tess, vectoradd_tess, use_jit):
+    """Chaining a non-differentiable output into a non-differentiable input.
+
+    The error names stop_gradient as the fix, and the fix gives the gradient of
+    the differentiable path. See #295.
+    """
+    weights = np.array([1.0, 2.0, 3.0], dtype="float32")
+    indices = np.array([0, 2, 2], dtype="int32")
+
+    def loss(weights, stop):
+        out = apply_tesseract(
+            gather_tess, inputs=dict(weights=weights, indices=indices)
+        )
+        b = jax.lax.stop_gradient(out["magnitude"]) if stop else out["magnitude"]
+        return apply_tesseract(vectoradd_tess, inputs=dict(a=out["gathered"], b=b))[
+            "c"
+        ].sum()
+
+    grad_fn = jax.grad(loss)
+    if use_jit:
+        grad_fn = jax.jit(grad_fn, static_argnums=1)
+
+    with pytest.raises(
+        ValueError, match=r"another Tesseract.*Differentiable.*stop_gradient"
+    ):
+        grad_fn(weights, False)
+
+    np.testing.assert_allclose(grad_fn(weights, True), [1.0, 0.0, 2.0], rtol=1e-6)
+
+
+@pytest.mark.parametrize("use_jit", [True, False])
 def test_discarded_tangent_fill_value(gather_tess, use_jit):
     """A non-differentiable output's tangent is a slot the caller can read.
 
@@ -1125,6 +1156,15 @@ def test_grad_reaches_a_dotted_dict_key(dict_key_tess, key):
     np.testing.assert_allclose(np.asarray(grads["params"][key]), np.full(3, 2.0))
 
 
+def test_grad_wrt_float64_dict_value(dict_key_tess):
+    inputs = {"params": {"w": jnp.ones(3, dtype=jnp.float64)}}
+    grads = jax.grad(lambda x: apply_tesseract(dict_key_tess, x)["result"].sum())(
+        inputs
+    )
+    assert grads["params"]["w"].dtype == np.float64
+    np.testing.assert_allclose(np.asarray(grads["params"]["w"]), np.full(3, 2.0))
+
+
 def test_discarded_fill_table_covers_every_schema_dtype(vectoradd_tess):
     """The fill table must cover every dtype a Tesseract schema can declare.
 
@@ -1165,6 +1205,7 @@ class InputSchema(BaseModel):
     c64: Array[(None,), "complex64"]
     open: Array[(None,), None]
     opt: Array[(None,), "float32"] | None = None
+    d: dict[str, Array[(None,), "float32"]]
 
 
 class OutputSchema(BaseModel):
@@ -1207,6 +1248,18 @@ def test_inputs_cast_to_schema_dtype(dtype_fields_schemas, field, src, expected)
     schemas = dtype_fields_schemas
     out = _validate_and_coerce_inputs({field: jnp.ones(3, dtype=src)}, schemas)
     assert out[field].dtype == np.dtype(expected)
+
+
+def test_dict_field_values_cast_to_schema_dtype(dtype_fields_schemas):
+    from tesseract_jax.primitive import _validate_and_coerce_inputs
+
+    schemas = dtype_fields_schemas
+    out = _validate_and_coerce_inputs(
+        {"d": {"a": jnp.ones(3, dtype=jnp.float64), "b": np.ones(2, dtype=np.int32)}},
+        schemas,
+    )
+    assert out["d"]["a"].dtype == np.float32
+    assert out["d"]["b"].dtype == np.float32
 
 
 def test_64bit_field_not_cast_without_x64(dtype_fields_schemas):
