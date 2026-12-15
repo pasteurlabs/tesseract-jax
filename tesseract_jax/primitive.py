@@ -20,6 +20,7 @@ from jax.core import ShapedArray
 from jax.interpreters import ad, batching, mlir
 from jax.typing import ArrayLike
 from tesseract_core import Tesseract
+from tesseract_core.sdk import schema_tree
 
 from tesseract_jax.batching import VMAP_METHOD_DISPATCH, VmapMethod
 from tesseract_jax.dce import live_jvp_output_positions, tesseract_dispatch_dce_rule
@@ -918,26 +919,6 @@ def _check_dtype(dtype: Any) -> None:
         )
 
 
-def _is_array_schema(prop_schema: dict) -> bool:
-    """Check if a schema property describes an array type."""
-    if "array_flags" in prop_schema:
-        return True
-    props = prop_schema.get("properties", {})
-    obj_type = props.get("object_type", {})
-    return obj_type.get("const") == "array"
-
-
-def _resolve_ref(ref: str, all_schemas: dict) -> dict:
-    """Resolve a $ref string like '#/components/schemas/Foo' to its schema dict.
-
-    OpenAPI schemas use JSON References to avoid duplication. Nested or shared types
-    in the Tesseract input schema are expressed as ``{"$ref": "#/components/schemas/Name"}``,
-    and this helper dereferences them so we can inspect the actual schema properties.
-    """
-    parts = ref.lstrip("#/").split("/")
-    return all_schemas[parts[-1]]
-
-
 def _is_scalar(value: Any) -> bool:
     """Check if a value is a Python or NumPy scalar."""
     return isinstance(value, (int, float, complex, bool, np.number, np.bool_))
@@ -966,26 +947,7 @@ def _coerce_array_input(value: Any, field_name: str) -> Any:
     )
 
 
-def _schema_dtype(prop_schema: dict) -> np.dtype | None:
-    """The dtype an array field's schema declares, or ``None`` if it leaves it open.
-
-    Read from ``array_dtype`` where the schema has it (tesseract-core#898).
-    Older schemas only carry the dtype in the ``dtype`` property's ``examples``,
-    with ``float64`` there for an open field too; an open field also accepts
-    complex input, which a ``Float64`` field does not.
-    """
-    if "array_dtype" in prop_schema:
-        name = prop_schema["array_dtype"]
-        return None if name is None else np.dtype(name)
-    dtype_schema = prop_schema.get("properties", {}).get("dtype", {})
-    name = (dtype_schema.get("examples") or [None])[0]
-    is_open = name is None or (
-        name == "float64" and "complex128" in dtype_schema.get("enum", ())
-    )
-    return None if is_open else np.dtype(name)
-
-
-def _cast_to_schema_dtype(value: Any, prop_schema: dict) -> Any:
+def _cast_to_schema_dtype(value: Any, dtype: str | None) -> Any:
     """Differentiable cast of an array to its schema dtype with `jax.numpy`.
 
     For inexact numerics (float/complex) behaviour is consistent with
@@ -996,8 +958,10 @@ def _cast_to_schema_dtype(value: Any, prop_schema: dict) -> Any:
     Integer or bool fields only get widening casts (``safe``; narrowing an
     integer or changing its sign can silently wrap around).
     """
-    target = _schema_dtype(prop_schema)
-    if target is None or value.dtype == target:
+    if dtype is None:
+        return value
+    target = np.dtype(dtype)
+    if value.dtype == target:
         return value
     if dtypes.canonicalize_dtype(target) != target:
         return value
@@ -1009,23 +973,11 @@ def _cast_to_schema_dtype(value: Any, prop_schema: dict) -> Any:
     return value
 
 
-def _optional_array_schema(prop_schema: dict, all_schemas: dict) -> dict | None:
-    """The array member of an ``anyOf`` schema, if it is the only one."""
-    members = [
-        _resolve_ref(m["$ref"], all_schemas) if "$ref" in m else m
-        for m in prop_schema.get("anyOf", ())
-    ]
-    arrays = [m for m in members if _is_array_schema(m)]
-    return arrays[0] if len(arrays) == 1 else None
+def _validate_and_coerce_inputs(inputs: Any, openapi_schema: dict) -> Any:
+    """Coerce inputs to JAX arrays where the Tesseract's input schema expects arrays.
 
-
-def _validate_and_coerce_inputs(
-    inputs: Any, input_schema: dict, all_schemas: dict
-) -> Any:
-    """Recursively validate and coerce inputs to JAX arrays where the schema expects arrays.
-
-    Walks the input data alongside the OpenAPI schema. When a leaf field is expected
-    to be an array (detected via array_flags or object_type):
+    tesseract-core's :func:`~tesseract_core.sdk.schema_tree.map_with_path`
+    finds the array fields, at any nesting depth. At each one:
     - Values implementing the ``__array__`` protocol (numpy/jax arrays) are converted
       via ``jnp.asarray()``.
     - Python scalars (int, float, bool, complex) are converted via ``jnp.asarray()``.
@@ -1034,55 +986,22 @@ def _validate_and_coerce_inputs(
       float or complex field and widening casts into an integer or bool field
       (see :func:`_cast_to_schema_dtype`).
     """
-    if not isinstance(inputs, dict):
+    try:
+        schema = schema_tree.parse(
+            openapi_schema, "#/components/schemas/Apply_InputSchema"
+        )
+    except ValueError:  # no input schema to go by
         return inputs
+    return schema_tree.map_with_path(_coerce_array_leaf, schema, inputs)
 
-    properties = input_schema.get("properties", {})
-    if not properties:
-        return inputs
 
-    result = {}
-    for key, value in inputs.items():
-        if key not in properties:
-            result[key] = value
-            continue
-
-        prop_schema = properties[key]
-
-        # Resolve $ref if present
-        if "$ref" in prop_schema:
-            prop_schema = _resolve_ref(prop_schema["$ref"], all_schemas)
-
-        if _is_array_schema(prop_schema):
-            result[key] = _cast_to_schema_dtype(
-                _coerce_array_input(value, key), prop_schema
-            )
-        elif prop_schema.get("type") == "object" or "properties" in prop_schema:
-            # Nested object - recurse
-            result[key] = _validate_and_coerce_inputs(value, prop_schema, all_schemas)
-        elif prop_schema.get("type") == "array" and "items" in prop_schema:
-            # Schema-level array (list of items) - validate items
-            items_schema = prop_schema["items"]
-            if "$ref" in items_schema:
-                items_schema = _resolve_ref(items_schema["$ref"], all_schemas)
-            if _is_array_schema(items_schema) and isinstance(value, (list, tuple)):
-                result[key] = type(value)(
-                    _cast_to_schema_dtype(
-                        _coerce_array_input(v, f"{key}[{i}]"), items_schema
-                    )
-                    for i, v in enumerate(value)
-                )
-            else:
-                result[key] = value
-        elif isinstance(value, (jax.Array, np.ndarray, jc.Tracer)) and (
-            array_schema := _optional_array_schema(prop_schema, all_schemas)
-        ):
-            # An optional array field (`Array[...] | None`) that was given an array.
-            result[key] = _cast_to_schema_dtype(value, array_schema)
-        else:
-            result[key] = value
-
-    return result
+def _coerce_array_leaf(
+    path: str, node: schema_tree.SchemaNode | None, leaf: Any
+) -> Any:
+    """Coerce and cast ``leaf`` if the schema says it is an array, else leave it."""
+    if not isinstance(node, schema_tree.ArraySchema):
+        return leaf
+    return _cast_to_schema_dtype(_coerce_array_input(leaf, path), node.dtype)
 
 
 def apply_tesseract(
@@ -1235,9 +1154,7 @@ def apply_tesseract(
         )
 
     # Validate and coerce scalar / array-like inputs to JAX arrays where the schema expects them
-    all_schemas = tesseract_client.openapi_schema["components"]["schemas"]
-    input_schema = all_schemas.get("Apply_InputSchema", {})
-    inputs = _validate_and_coerce_inputs(inputs, input_schema, all_schemas)
+    inputs = _validate_and_coerce_inputs(inputs, tesseract_client.openapi_schema)
 
     # Every call is dispatched through the primitive (see the def_impl note
     # above), which needs abstract_eval to report the output shapes, so a

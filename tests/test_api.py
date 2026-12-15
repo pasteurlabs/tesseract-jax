@@ -1182,7 +1182,7 @@ def dtype_fields_schemas(tmp_path_factory):
 
     api = tmp_path_factory.mktemp("dtype_fields") / "tesseract_api.py"
     api.write_text(_DTYPE_FIELDS_API)
-    return Tesseract.from_tesseract_api(api).openapi_schema["components"]["schemas"]
+    return Tesseract.from_tesseract_api(api).openapi_schema
 
 
 @pytest.mark.parametrize(
@@ -1205,9 +1205,7 @@ def test_inputs_cast_to_schema_dtype(dtype_fields_schemas, field, src, expected)
     from tesseract_jax.primitive import _validate_and_coerce_inputs
 
     schemas = dtype_fields_schemas
-    out = _validate_and_coerce_inputs(
-        {field: jnp.ones(3, dtype=src)}, schemas["Apply_InputSchema"], schemas
-    )
+    out = _validate_and_coerce_inputs({field: jnp.ones(3, dtype=src)}, schemas)
     assert out[field].dtype == np.dtype(expected)
 
 
@@ -1223,7 +1221,6 @@ def test_64bit_field_not_cast_without_x64(dtype_fields_schemas):
     try:
         out = _validate_and_coerce_inputs(
             {"f64": jnp.ones(3, dtype=jnp.float32)},
-            schemas["Apply_InputSchema"],
             schemas,
         )
     finally:
@@ -1231,21 +1228,172 @@ def test_64bit_field_not_cast_without_x64(dtype_fields_schemas):
     assert out["f64"].dtype == np.float32
 
 
-def test_schema_without_dtype_examples_is_open():
-    """An array schema that names no dtype is treated as accepting any dtype."""
-    from tesseract_jax.primitive import _schema_dtype
+_NESTED_FIELDS_API = """
+from typing import NamedTuple
 
-    assert _schema_dtype({"properties": {"dtype": {"type": "string"}}}) is None
+from pydantic import BaseModel
+from tesseract_core.runtime import Array, Differentiable
+
+A = Differentiable[Array[(None,), "float32"]]
 
 
-@pytest.mark.parametrize("array_dtype", ["float32", None])
-def test_schema_array_dtype_takes_precedence(array_dtype):
-    """``array_dtype`` (tesseract-core#898) wins over the ``examples`` fallback."""
-    from tesseract_jax.primitive import _schema_dtype
+class NT(NamedTuple):
+    a: A
+    b: A
 
-    prop_schema = {
-        "array_dtype": array_dtype,
-        "properties": {"dtype": {"examples": ["int8"], "enum": ["int8"]}},
-    }
-    expected = None if array_dtype is None else np.dtype(array_dtype)
-    assert _schema_dtype(prop_schema) == expected
+
+class Sub(BaseModel):
+    x: A
+
+
+class InputSchema(BaseModel):
+    lst: list[A] = []
+    tup: tuple[A, A]
+    nt: NT
+    d: dict[str, A] = {}
+    dl: dict[str, list[A]] = {}
+    dm: dict[str, Sub] = {}
+    sub: Sub
+    opt_sub: Sub | None = None
+    u: Sub | A
+    lo: list[A | None] = []
+    plain: Array[(None,), "float32"]
+
+
+class OutputSchema(BaseModel):
+    y: A
+
+
+def apply(inputs):
+    return OutputSchema(y=inputs.plain)
+"""
+
+
+@pytest.fixture(scope="module")
+def nested_fields_schemas(tmp_path_factory):
+    from tesseract_core import Tesseract
+
+    api = tmp_path_factory.mktemp("nested_fields") / "tesseract_api.py"
+    api.write_text(_NESTED_FIELDS_API)
+    return Tesseract.from_tesseract_api(api).openapi_schema
+
+
+_X64 = np.ones(2, dtype=np.float64)
+
+
+@pytest.mark.parametrize(
+    "inputs, get",
+    [
+        ({"lst": [_X64]}, lambda o: o["lst"][0]),
+        ({"tup": (_X64, _X64)}, lambda o: o["tup"][1]),
+        ({"d": {"k": _X64}}, lambda o: o["d"]["k"]),
+        ({"d": {"k": 1.5}}, lambda o: o["d"]["k"]),  # scalar coerced, then cast
+        ({"dl": {"k": [_X64]}}, lambda o: o["dl"]["k"][0]),
+        ({"dm": {"k": {"x": _X64}}}, lambda o: o["dm"]["k"]["x"]),
+        ({"sub": {"x": _X64}}, lambda o: o["sub"]["x"]),
+        ({"opt_sub": {"x": _X64}}, lambda o: o["opt_sub"]["x"]),
+        ({"u": _X64}, lambda o: o["u"]),
+        ({"u": {"x": _X64}}, lambda o: o["u"]["x"]),
+        ({"lo": [None, _X64]}, lambda o: o["lo"][1]),
+    ],
+    ids=lambda v: next(iter(v)) if isinstance(v, dict) else "",
+)
+def test_nested_inputs_cast_to_schema_dtype(nested_fields_schemas, inputs, get):
+    from tesseract_jax.primitive import _validate_and_coerce_inputs
+
+    schemas = nested_fields_schemas
+    out = _validate_and_coerce_inputs(inputs, schemas)
+    assert get(out).dtype == np.float32
+
+
+def test_namedtuple_input_cast_and_type_kept(nested_fields_schemas):
+    from collections import namedtuple
+
+    from tesseract_jax.primitive import _validate_and_coerce_inputs
+
+    NT = namedtuple("NT", "a b")
+    schemas = nested_fields_schemas
+    out = _validate_and_coerce_inputs({"nt": NT(_X64, _X64)}, schemas)
+    assert type(out["nt"]) is NT
+    assert out["nt"].b.dtype == np.float32
+
+
+def test_nested_list_for_array_rejected(nested_fields_schemas):
+    from tesseract_jax.primitive import _validate_and_coerce_inputs
+
+    schemas = nested_fields_schemas
+    with pytest.raises(TypeError, match=r"Input 'd\.\{k\}' expects an array"):
+        _validate_and_coerce_inputs({"d": {"k": [1.0, 2.0]}}, schemas)
+
+
+def test_grad_wrt_float64_nested_inputs(pytree_tess, pytree_tess_inputs):
+    """float64 inputs to nested ``Float32`` fields get float64 gradients (#292).
+
+    The fields sit in dicts, a nested model and a list. JAX only accepts the
+    Tesseract's float32 cotangents because the inputs are cast inside JAX.
+    """
+    inputs = jax.tree.map(lambda x: jnp.asarray(x, jnp.float64), pytree_tess_inputs)
+    diff = {k: inputs[k] for k in ("alpha", "beta", "delta")}
+    static = {k: inputs[k] for k in ("epsilon", "zeta")}
+
+    def loss(diff):
+        return apply_tesseract(pytree_tess, {**diff, **static})["result"].sum()
+
+    grads = jax.jit(jax.grad(loss))(diff)
+    assert {g.dtype for g in jax.tree.leaves(grads)} == {np.dtype(np.float64)}
+
+
+_NAMEDTUPLE_GRAD_API = """
+from typing import NamedTuple
+
+import numpy as np
+from pydantic import BaseModel
+from tesseract_core.runtime import Array, Differentiable, Float32
+
+A = Differentiable[Array[(None,), Float32]]
+
+
+class NT(NamedTuple):
+    a: A
+    b: A
+
+
+class InputSchema(BaseModel):
+    nt: NT
+
+
+class OutputSchema(BaseModel):
+    y: A
+
+
+def apply(inputs):
+    return OutputSchema(y=2 * inputs.nt.a + 3 * inputs.nt.b)
+
+
+def abstract_eval(abstract_inputs):
+    return {"y": {"shape": abstract_inputs.nt.a.shape, "dtype": "float32"}}
+
+
+def vector_jacobian_product(inputs, vjp_inputs, vjp_outputs, cotangent_vector):
+    scale = {"nt.[0]": 2, "nt.[1]": 3}
+    ct = np.asarray(cotangent_vector["y"])
+    return {p: (scale[p] * ct).astype(np.float32) for p in vjp_inputs}
+"""
+
+
+def test_grad_wrt_float64_namedtuple_inputs(tmp_path):
+    """NamedTuple members are cast too, and differentiable end to end."""
+    from tesseract_core import Tesseract
+
+    api = tmp_path / "tesseract_api.py"
+    api.write_text(_NAMEDTUPLE_GRAD_API)
+    tess = Tesseract.from_tesseract_api(api)
+
+    def loss(a, b):
+        return apply_tesseract(tess, {"nt": (a, b)})["y"].sum()
+
+    x = jnp.ones(3, jnp.float64)
+    ga, gb = jax.jit(jax.grad(loss, argnums=(0, 1)))(x, x)
+    assert ga.dtype == gb.dtype == jnp.float64
+    np.testing.assert_allclose(np.asarray(ga), np.full(3, 2.0))
+    np.testing.assert_allclose(np.asarray(gb), np.full(3, 3.0))
