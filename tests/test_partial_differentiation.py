@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 from tesseract_jax import apply_tesseract
+from tesseract_jax.primitive import tesseract_dispatch_p
 
 
 @pytest.mark.parametrize("use_jit", [False, True])
@@ -312,10 +313,9 @@ def test_jitted_jvp_endpoint_restricts_jvp_outputs(
 def test_jacfwd_of_tangent_fn_restricts_jac_inputs(univariate_tess, monkeypatch):
     """``jacfwd`` of a linearized function wrt one argument narrows the request too.
 
-    The tangent function's other argument gets a symbolic-zero tangent, which is
-    instantiated to dense zeros before it can cross a bind. Its Jacobian column
-    would then be fetched only to be multiplied by those zeros, so the JVP rule
-    recomputes ``has_tangent`` for the tangent bind rather than inheriting it.
+    The tangent function's other argument receives a symbolic-zero tangent, so
+    the JVP rule omits it from the derivative bind and narrows ``has_tangent``
+    rather than inheriting the wider mask.
     """
     x = jnp.array(1.0, dtype="float64")
     y = jnp.array(2.0, dtype="float64")
@@ -480,3 +480,267 @@ def test_jacfwd_of_tangent_fn_prunes_like_jacfwd(
             "expected un-jitted jacfwd(f) to request more rows than the "
             "linearized path, since forward-mode DCE does not run eagerly"
         )
+
+
+def _dispatch_eqns(closed_jaxpr, eval_func: str):
+    return [
+        eqn
+        for eqn in closed_jaxpr.jaxpr.eqns
+        if eqn.primitive is tesseract_dispatch_p
+        and eqn.params["params"].eval_func == eval_func
+    ]
+
+
+def test_jvp_omits_zero_tangent_operands(pytree_tess, pytree_tess_inputs, gather_tess):
+    """A partial ``jvp`` passes only live tangents across ``tesseract_dispatch``.
+
+    Undifferentiated primals carry symbolic-zero tangents (``float0`` for
+    integer inputs). Dropping them from the ``jacobian_vector_product`` bind
+    avoids materializing dense zero arrays for slots the endpoint never reads.
+    """
+    inp = jax.tree.map(jnp.asarray, pytree_tess_inputs)
+    x = inp["alpha"]["x"]
+    tx = jnp.ones_like(x)
+
+    def f(x):
+        return apply_tesseract(pytree_tess, {**inp, "alpha": {**inp["alpha"], "x": x}})[
+            "result"
+        ]
+
+    jaxpr = jax.make_jaxpr(lambda x_, tx_: jax.jvp(f, (x_,), (tx_,)))(x, tx)
+    (jvp_eqn,) = _dispatch_eqns(jaxpr, "jacobian_vector_product")
+    params = jvp_eqn.params["params"]
+    assert sum(params.has_tangent) == 1
+    assert len(jvp_eqn.invars) == params.n_primals + 1
+    assert all(eqn.primitive.name != "broadcast_in_dim" for eqn in jaxpr.jaxpr.eqns)
+
+    weights = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
+    indices = jnp.array([2, 0, 1], dtype=jnp.int32)
+    tw = jnp.array([0.5, -1.0, 2.0], dtype=jnp.float32)
+
+    def g(w):
+        return apply_tesseract(gather_tess, {"weights": w, "indices": indices})[
+            "gathered"
+        ]
+
+    gather_jaxpr = jax.make_jaxpr(lambda w_, tw_: jax.jvp(g, (w_,), (tw_,)))(
+        weights, tw
+    )
+    (gather_jvp_eqn,) = _dispatch_eqns(gather_jaxpr, "jacobian_vector_product")
+    assert len(gather_jvp_eqn.invars) == gather_jvp_eqn.params["params"].n_primals + 1
+    assert all(v.aval.dtype != jax.dtypes.float0 for v in gather_jvp_eqn.invars)
+
+
+def test_jvp_of_tangent_fn_narrows_already_partial_tangents(
+    pytree_tess, pytree_tess_inputs, monkeypatch
+):
+    """Differentiating an already-partial ``tangent_fn`` narrows ``has_tangent`` cleanly.
+
+    ``f(x, y)`` differentiates two of ``pytree_tess``'s array inputs while
+    closing over the rest, so ``tangent_fn`` already carries fewer tangent
+    operands than ``n_primals``. Differentiating ``tangent_fn`` wrt ``x`` alone
+    must drop ``y``'s symbolic-zero tangent and produce a ``n_primals``-wide
+    ``has_tangent`` mask with only ``x`` active.
+    """
+    inp = jax.tree.map(jnp.asarray, pytree_tess_inputs)
+    x, y = inp["alpha"]["x"], inp["alpha"]["y"]
+    dx = jnp.ones_like(x)
+
+    def f(x, y):
+        return apply_tesseract(pytree_tess, {**inp, "alpha": {"x": x, "y": y}})[
+            "result"
+        ]
+
+    _primal, tangent_fn = jax.linearize(f, x, y)
+
+    jaxpr = jax.make_jaxpr(
+        lambda vx, dvx: jax.jvp(lambda u: tangent_fn(u, y), (vx,), (dvx,))
+    )(x, dx)
+    jvp_eqns = _dispatch_eqns(jaxpr, "jacobian_vector_product")
+    assert len(jvp_eqns) == 2
+    deriv_eqn = next(
+        eqn for eqn in jvp_eqns if sum(eqn.params["params"].has_tangent) == 1
+    )
+    deriv_params = deriv_eqn.params["params"]
+    assert len(deriv_params.has_tangent) == deriv_params.n_primals
+    assert len(deriv_eqn.invars) == deriv_params.n_primals + 1
+
+    expected = jax.jacfwd(f, argnums=0)(x, y)
+    captured: list[list[str]] = []
+    orig = pytree_tess.jacobian
+
+    def spy(*, inputs, jac_inputs, jac_outputs):
+        captured.append(sorted(jac_inputs))
+        return orig(inputs=inputs, jac_inputs=jac_inputs, jac_outputs=jac_outputs)
+
+    monkeypatch.setattr(pytree_tess, "jacobian", spy)
+    got = jax.jacfwd(tangent_fn, argnums=0)(x, y)
+    np.testing.assert_allclose(got, expected, rtol=1e-5)
+    assert captured == [["alpha.{x}"]]
+
+
+def test_jvp_of_vjp_fn_omits_zero_cotangent_tangents(
+    pytree_tess, pytree_tess_inputs, monkeypatch
+):
+    """Differentiating ``vjp_fn`` wrt one cotangent omits symbolic-zero cotangents."""
+    inp = jax.tree.map(jnp.asarray, pytree_tess_inputs)
+    alpha = inp["alpha"]
+
+    def f(a):
+        out = apply_tesseract(pytree_tess, {**inp, "alpha": a})
+        return out["result"], out["result_dict"]
+
+    (res_out, dict_out), vjp_fn = jax.vjp(f, alpha)
+    ct_res = jnp.ones_like(res_out)
+    dct_res = jnp.full_like(res_out, 2.5)
+    ct_dict = jax.tree.map(jnp.ones_like, dict_out)
+
+    def only_first_cotan(c):
+        return vjp_fn((c, ct_dict))[0]
+
+    jaxpr = jax.make_jaxpr(lambda c, dc: jax.jvp(only_first_cotan, (c,), (dc,)))(
+        ct_res, dct_res
+    )
+    vjp_eqns = _dispatch_eqns(jaxpr, "vector_jacobian_product")
+    assert len(vjp_eqns) == 2
+    deriv_eqn = next(
+        eqn for eqn in vjp_eqns if sum(eqn.params["params"].has_cotangent) == 1
+    )
+    assert len(deriv_eqn.invars) == deriv_eqn.params["params"].n_primals + 1
+
+    zero_dict = jax.tree.map(jnp.zeros_like, ct_dict)
+    expected = vjp_fn((dct_res, zero_dict))[0]
+
+    seen_outputs: list[list[str]] = []
+    orig_vjp = pytree_tess.vector_jacobian_product
+
+    def spy_vjp(*, inputs, vjp_inputs, vjp_outputs, cotangent_vector):
+        seen_outputs.append(sorted(vjp_outputs))
+        return orig_vjp(
+            inputs=inputs,
+            vjp_inputs=vjp_inputs,
+            vjp_outputs=vjp_outputs,
+            cotangent_vector=cotangent_vector,
+        )
+
+    monkeypatch.setattr(pytree_tess, "vector_jacobian_product", spy_vjp)
+    _primal_grad, tangent_grad = jax.jvp(only_first_cotan, (ct_res,), (dct_res,))
+    jax.tree.map(
+        lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-5),
+        tangent_grad,
+        expected,
+    )
+    assert ["result"] in seen_outputs
+
+
+@pytest.mark.parametrize("use_jit", [False, True])
+def test_transpose_of_vjp_fn_omits_zero_tangents_and_narrows_jvp(
+    pytree_tess, pytree_tess_inputs, use_jit, monkeypatch
+):
+    """Transposing ``vjp_fn`` omits zero tangents and drops unused VJP outputs.
+
+    ``vjp_fn`` returns gradients for both ``alpha.x`` and ``alpha.y`` while
+    ``beta`` and ``delta`` are closed over. Consuming only ``alpha.x``'s
+    gradient leaves ``alpha.y``'s incoming cotangent as ``ad.Zero``; the
+    transposed ``jacobian_vector_product`` bind must carry only ``alpha.x``'s
+    tangent operand and request only ``alpha.{x}`` from the endpoint.
+    """
+    inp = jax.tree.map(jnp.asarray, pytree_tess_inputs)
+    alpha = inp["alpha"]
+    vx = jnp.array([1.0, -2.0, 0.5], dtype=jnp.float32)
+
+    def f(a):
+        return apply_tesseract(
+            pytree_tess,
+            {**inp, "alpha": a},
+            materialize_jacobian=False,
+            vmap_method="sequential",
+        )["result"]
+
+    primal_out, vjp_fn = jax.vjp(f, alpha)
+    ct = jnp.ones_like(primal_out)
+
+    def g(c):
+        grad_alpha = vjp_fn(c)[0]
+        return jnp.sum(grad_alpha["x"] * vx)
+
+    jaxpr = jax.make_jaxpr(jax.grad(g))(ct)
+    (jvp_eqn,) = _dispatch_eqns(jaxpr, "jacobian_vector_product")
+    params = jvp_eqn.params["params"]
+    assert sum(params.has_tangent) == 1
+    assert len(jvp_eqn.invars) == params.n_primals + 1
+
+    _, expected = jax.jvp(lambda x_: f({**alpha, "x": x_}), (alpha["x"],), (vx,))
+
+    seen_inputs: list[list[str]] = []
+    orig_jvp = pytree_tess.jacobian_vector_product
+
+    def spy_jvp(*, inputs, jvp_inputs, jvp_outputs, tangent_vector):
+        seen_inputs.append(sorted(jvp_inputs))
+        return orig_jvp(
+            inputs=inputs,
+            jvp_inputs=jvp_inputs,
+            jvp_outputs=jvp_outputs,
+            tangent_vector=tangent_vector,
+        )
+
+    monkeypatch.setattr(pytree_tess, "jacobian_vector_product", spy_jvp)
+    grad_fn = jax.jit(jax.grad(g)) if use_jit else jax.grad(g)
+    got = grad_fn(ct)
+    np.testing.assert_allclose(got, expected, rtol=1e-5)
+    assert seen_inputs == [["alpha.{x}"]]
+
+
+@pytest.mark.parametrize(
+    "vmap_method",
+    ["sequential", "expand_dims", "broadcast_all", "auto_experimental"],
+)
+@pytest.mark.parametrize("use_jit", [False, True])
+def test_vmap_over_partial_jvp_all_vmap_methods(batched_tess, vmap_method, use_jit):
+    """All ``vmap_method`` strategies align pruned JVP tangents against primals."""
+    x = jnp.array([1.2, -0.5], dtype=jnp.float64)
+    y = jnp.array([0.8, 1.5], dtype=jnp.float64)
+    tx = jnp.array([0.3, -0.7], dtype=jnp.float64)
+    x_batch = jnp.stack([x, x + 0.25, x - 0.5])
+    y_batch = jnp.stack([y, y + 0.4, y - 0.2])
+
+    def apply_xy(xv, yv, method=vmap_method):
+        return apply_tesseract(
+            batched_tess,
+            {"x": xv, "y": yv},
+            vmap_method=method,
+            materialize_jacobian=False,
+        )["result"]
+
+    def ref_xy(xv, yv):
+        return (1.0 - xv) ** 2 + 100.0 * (yv - xv**2) ** 2
+
+    def maybe_jit(fn):
+        return jax.jit(fn) if use_jit else fn
+
+    # 1. Batched tangents on x with unbatched primals (jacfwd without shortcut).
+    got_jac = maybe_jit(jax.jacfwd(lambda xv: apply_xy(xv, y)))(x)
+    exp_jac = jax.jacfwd(lambda xv: ref_xy(xv, y))(x)
+    np.testing.assert_allclose(got_jac, exp_jac, rtol=1e-5)
+
+    # 2. vmap over the undifferentiated primal y while taking jvp wrt x.
+    vmap_undiff = jax.vmap(
+        lambda yi: jax.jvp(lambda xv: apply_xy(xv, yi), (x,), (tx,))[1]
+    )
+    ref_undiff = jax.vmap(lambda yi: jax.jvp(lambda xv: ref_xy(xv, yi), (x,), (tx,))[1])
+    np.testing.assert_allclose(
+        maybe_jit(vmap_undiff)(y_batch), ref_undiff(y_batch), rtol=1e-5
+    )
+
+    # 3. vmap over the differentiated primal x with an unbatched tangent tx.
+    vmap_diff = jax.vmap(
+        lambda xi: jax.jvp(lambda xv: apply_xy(xv, y), (xi,), (tx,))[1]
+    )
+    ref_diff = jax.vmap(lambda xi: jax.jvp(lambda xv: ref_xy(xv, y), (xi,), (tx,))[1])
+    if vmap_method != "sequential":
+        vmap_jaxpr = jax.make_jaxpr(vmap_diff)(x_batch)
+        (jvp_eqn,) = _dispatch_eqns(vmap_jaxpr, "jacobian_vector_product")
+        assert len(jvp_eqn.invars) == jvp_eqn.params["params"].n_primals + 1
+    np.testing.assert_allclose(
+        maybe_jit(vmap_diff)(x_batch), ref_diff(x_batch), rtol=1e-5
+    )

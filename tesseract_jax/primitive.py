@@ -65,12 +65,26 @@ def _env_flag(name: str, default: bool) -> bool:
     )
 
 
-def _instantiate_zeros(tangents: Sequence[Any]) -> tuple[ArrayLike, ...]:
-    """Densify symbolic zeros, which cannot be passed to ``bind`` as-is."""
-    return tuple(
-        jax.numpy.zeros_like(t.aval) if isinstance(t, jax._src.ad_util.Zero) else t
-        for t in tangents
-    )
+def _narrow_active_operands(
+    active_mask: Sequence[bool],
+    operands: Sequence[ArrayLike | ad.Zero],
+) -> tuple[tuple[ArrayLike, ...], tuple[bool, ...]]:
+    """Drop symbolic-zero entries from ``operands`` and clear their ``active_mask`` bits."""
+    op_iter = iter(operands)
+    kept: list[ArrayLike] = []
+    narrowed: list[bool] = []
+    for active in active_mask:
+        if not active:
+            narrowed.append(False)
+            continue
+        op = next(op_iter)
+        if isinstance(op, jax._src.ad_util.Zero):
+            narrowed.append(False)
+        else:
+            narrowed.append(True)
+            kept.append(op)
+    assert next(op_iter, None) is None
+    return tuple(kept), tuple(narrowed)
 
 
 @tesseract_dispatch_p.def_abstract_eval
@@ -218,14 +232,10 @@ def tesseract_dispatch_jvp_rule(
             f"Cannot take higher-order derivatives of {params.eval_func!r}"
         )
 
-    #  https://github.com/jax-ml/jax/issues/16303#issuecomment-1585295819
-    #  mattjj: taking a narrow pigeon-holed view, anywhere you see a symbolic
-    #          zero `Zero(AbstractToken)`, i.e. in a JVP or transpose rule
-    #          (not in ad.py's backward_pass), you probably want to instantiate
-    #          it so that it's no longer symbolic
-
     n_primals = params.n_primals
     has_tangent = params.has_tangent
+    deriv_has_tangent = has_tangent
+    deriv_has_cotangent = params.has_cotangent
 
     if params.eval_func == "apply":
         # Compute which primals have non-zero tangents
@@ -248,8 +258,11 @@ def tesseract_dispatch_jvp_rule(
         for path, val in _flat_tangents.items():
             if val is None:
                 raise _nondiff_input_tangent_error(path)
-        # Differentiating `apply` means differentiating wrt its primals.
-        tan_args_ = _instantiate_zeros(tan_args)
+        # Differentiating `apply` means differentiating wrt its primals. Pass only
+        # the real tangents to the bind; symbolic-zero slots are omitted and
+        # reconstructed as None via `has_tangent` at the endpoint boundary.
+        tan_args_ = tuple(t for t, h in zip(tan_args, has_tangent, strict=True) if h)
+        deriv_has_tangent = has_tangent
     else:
         # A derivative endpoint is linear in its (co)tangent slots, so its JVP is
         # that same endpoint at the new (co)tangents. Its primals are another
@@ -259,26 +272,19 @@ def tesseract_dispatch_jvp_rule(
                 "Cannot differentiate a Tesseract derivative endpoint with respect "
                 "to its primal inputs, as this needs a second derivative."
             )
-        tan_args_ = _instantiate_zeros(tan_args[n_primals:])
-
-    # `has_tangent` describes a bind's own (co)tangent operands, so the derivative
-    # bind below needs one for `tan_args_` rather than the mask it inherited. Only
-    # a `jacobian_vector_product` can have one: its linear slots are tangents, one
-    # per primal, which is how `has_tangent` is indexed. A
-    # `vector_jacobian_product`'s are cotangents, one per output, so they cannot
-    # size such a mask and it keeps the inherited value -- as does `res`, which
-    # reproduces the original call over the original operands.
-    #
-    # Not cosmetic: the batching rule turns `has_tangent` into `live_input_paths`,
-    # i.e. which columns of the Jacobian get requested, so an inherited mask
-    # over-fetches whenever only some arguments are differentiated.
-    # `jacfwd(lin_fn, argnums=0)` would ask for every column and then multiply the
-    # unwanted ones by the zeros instantiated above.
-    deriv_has_tangent = has_tangent
-    if params.eval_func == "jacobian_vector_product":
-        deriv_has_tangent = tuple(
-            not isinstance(t, jax._src.ad_util.Zero) for t in tan_args[n_primals:]
-        )
+        # `has_tangent` / `has_cotangent` describe a bind's own linear operands,
+        # which already omit earlier symbolic-zero slots. Narrow the active mask
+        # further where any of the incoming linear tangents are themselves
+        # symbolic zeros, while leaving `res` with the original mask and operands.
+        if params.eval_func == "jacobian_vector_product":
+            tan_args_, deriv_has_tangent = _narrow_active_operands(
+                has_tangent, tan_args[n_primals:]
+            )
+        else:
+            base_has_cotan = params.has_cotangent or (True,) * len(tan_args[n_primals:])
+            tan_args_, deriv_has_cotangent = _narrow_active_operands(
+                base_has_cotan, tan_args[n_primals:]
+            )
 
     # this leads to an abstract_eval call and a jvp
     jvp = tesseract_dispatch_p.bind(
@@ -286,6 +292,7 @@ def tesseract_dispatch_jvp_rule(
         *tan_args_,
         params=params.replace(
             has_tangent=deriv_has_tangent,
+            has_cotangent=deriv_has_cotangent,
             eval_func=(
                 "vector_jacobian_product"
                 if params.eval_func == "vector_jacobian_product"
@@ -414,22 +421,18 @@ def tesseract_dispatch_transpose_rule(
         has_tangent = params.has_tangent
 
         # ``cotangent`` aligns with the forward VJP's outputs, i.e. the
-        # differentiated primals. Scatter it into a full tangent per primal so the
-        # JVP bind sees the one-slot-per-primal layout its dispatch expects. A
-        # non-differentiated primal's slot is filtered out before the endpoint
-        # call, but still has to be a concrete array for the bind, so fill it with
-        # a dense zero shaped like that primal.
-        # ``primal_args`` are all concrete here (UndefinedPrimals were rejected
-        # above), so each doubles as a shape/dtype template for its zero tangent.
-        cotan_iter = iter(_instantiate_zeros(cotangent))
-        tangents = tuple(
-            next(cotan_iter) if h else jnp.zeros_like(p)
-            for p, h in zip(primal_args, has_tangent, strict=True)
-        )
+        # differentiated primals. Drop any incoming symbolic-zero cotangents and
+        # narrow ``has_tangent`` to the remaining live tangents so the JVP bind
+        # carries only real tangent operands without materializing dense zeros.
+        tangents, jvp_has_tangent = _narrow_active_operands(has_tangent, cotangent)
         jvp = tesseract_dispatch_p.bind(
             *primal_args,
             *tangents,
-            params=params.replace(eval_func="jacobian_vector_product"),
+            params=params.replace(
+                eval_func="jacobian_vector_product",
+                has_tangent=jvp_has_tangent,
+                has_cotangent=(),
+            ),
         )
         # The JVP bind returns one output per Tesseract output. The forward VJP's
         # linear operands were only the real cotangents, so return those slots.
@@ -482,12 +485,9 @@ def tesseract_dispatch_transpose_rule(
         ),
     )
 
-    # The bind returns a cotangent only for each differentiated primal
-    # (has_tangent). Scatter them back into full primal order, leaving None where
-    # no cotangent flows. JAX reads None as a symbolic zero for that operand.
-    vjp_iter = iter(vjp)
-    input_cotangents = [next(vjp_iter) if h else None for h in params.has_tangent]
-    return tuple([None] * len(primal_args) + input_cotangents)
+    # Both the forward JVP's tangent operands and the VJP bind's outputs carry
+    # one entry per differentiated primal (``has_tangent``) in matching order.
+    return tuple([None] * len(primal_args) + list(vjp))
 
 
 ad.primitive_transposes[tesseract_dispatch_p] = tesseract_dispatch_transpose_rule
@@ -755,19 +755,24 @@ def _batched_via_jacobian(
         schema_paths=params.client.differentiable_output_paths,
     )
 
-    # Map each (schema-diff) ∧ (has_tangent) input path to its position in
-    # ``tans``. ``keys()`` give the path order of the Jacobian's columns;
-    # ``values()`` give the corresponding ``tans`` positions. Excludes
-    # JAX-zero tangents (JVP) and non-requested gradients (VJP).
-    diff_input_path_to_pos: dict[str, int] = {}
+    # For each (schema-diff) and (has_tangent) input path, record both its
+    # position in ``primals`` (0..n_primals-1, used as VJP output templates) and
+    # its position in ``tans`` (0..sum(has_tangent)-1, used on JVP where
+    # symbolic-zero tangents were omitted at the bind).
+    diff_input_primal_pos: dict[str, int] = {}
+    diff_input_tan_pos: dict[str, int] = {}
     non_static_idx = 0
+    tan_idx = 0
     for (p, v), is_static in zip(
         flat_inputs.items(), params.static_input_mask, strict=True
     ):
         if is_static:
             continue
-        if v is not None and params.has_tangent[non_static_idx]:
-            diff_input_path_to_pos[p] = non_static_idx
+        if params.has_tangent[non_static_idx]:
+            if v is not None:
+                diff_input_primal_pos[p] = non_static_idx
+                diff_input_tan_pos[p] = tan_idx
+            tan_idx += 1
         non_static_idx += 1
 
     # Map each live diff output path to its leaf index in the output pytree (the
@@ -789,12 +794,12 @@ def _batched_via_jacobian(
         *primals,
         params=params.replace(
             eval_func="jacobian",
-            live_input_paths=tuple(diff_input_path_to_pos),
+            live_input_paths=tuple(diff_input_primal_pos),
             live_output_paths=tuple(diff_output_path_to_pos),
             jac_mode="fwd" if params.eval_func == "jacobian_vector_product" else "bwd",
         ),
     )
-    n_in = len(diff_input_path_to_pos)
+    n_in = len(diff_input_primal_pos)
     n_out = len(diff_output_path_to_pos)
     # Reshape the row-major (out, in) flat tuple into a 2D list-of-lists so
     # indexing reads as ``jac_blocks[out_i][in_j]``.
@@ -842,7 +847,7 @@ def _batched_via_jacobian(
     if params.eval_func == "jacobian_vector_product":
         # Filter tangents to matrix-column order, then for each diff row sum
         # the per-column matvec contributions.
-        filtered_tans = [tans[pos] for pos in diff_input_path_to_pos.values()]
+        filtered_tans = [tans[pos] for pos in diff_input_tan_pos.values()]
         diff_avals = [params.output_avals[i] for i in diff_output_path_to_pos.values()]
         diff_outs = jax.tree.map(
             lambda slot, jac_row: _tree_sum(
@@ -875,7 +880,7 @@ def _batched_via_jacobian(
     # (symbolic zeros dropped at the bind), in the same order as the surviving rows
     # of ``diff_output_path_to_pos``, so take them straight through.
     jac_cols = [list(col) for col in zip(*jac_blocks, strict=True)]
-    diff_primals = [primals[pos] for pos in diff_input_path_to_pos.values()]
+    diff_primals = [primals[pos] for pos in diff_input_primal_pos.values()]
     diff_grads = jax.tree.map(
         lambda slot, jac_col: _tree_sum(
             jax.tree.map(_rmatmul, jac_col, list(tans)), slot

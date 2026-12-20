@@ -322,7 +322,7 @@ def test_jacfwd_of_tangent_fn_partial_argnums(pytree_tess, pytree_tess_inputs, a
     """Differentiating only some arguments leaves the rest symbolically zero.
 
     Uses a multi-differentiable-input tesseract so that some tangent slots arrive
-    as ad.Zero and have to be instantiated before they can cross a bind.
+    as ``ad.Zero`` and are omitted from the derivative bind.
     """
     inp = pytree_tess_inputs
 

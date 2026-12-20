@@ -352,15 +352,11 @@ class Jaxeract:
         has_tangent = params.has_tangent
         n_primals = params.n_primals
         primals = array_args[:n_primals]
-        # array_args[n_primals:] contains ALL tangents (zeroed for has_tangent=False).
-        # Filter to only the has_tangent=True ones before calling combine_args, which
-        # expects exactly sum(has_tangent) tangents.
-        all_tangents = array_args[n_primals:]
-        tangents = tuple(t for t, h in zip(all_tangents, has_tangent, strict=True) if h)
-
-        # Expand filtered tangents back to full length using has_tangent:
-        # positions where has_tangent=True get the tangent, False gets None
-        n_zeros = len(primals) - sum(has_tangent)
+        # array_args[n_primals:] holds only the live tangents (has_tangent=True);
+        # scatter them back to full primal width with None for symbolic-zero slots.
+        tangents = array_args[n_primals:]
+        assert len(tangents) == sum(has_tangent)
+        n_zeros = len(primals) - len(tangents)
         full_tangents = combine_args([None] * n_zeros, tangents, has_tangent)
 
         primal_inputs = unflatten_args(

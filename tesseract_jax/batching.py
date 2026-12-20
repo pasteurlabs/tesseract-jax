@@ -54,11 +54,15 @@ def _dispatch_vectorized(
     """Common vectorized dispatch: broadcast JVP tangents, prepend batch dim, bind."""
     # JVP: broadcast primal/tangent to match if batch dims differ
     if params.eval_func == "jacobian_vector_product":
-        for i in range(n_primals):
-            if is_batched_mask[i] != is_batched_mask[i + n_primals]:
-                new_args[i], new_args[i + n_primals] = jnp.broadcast_arrays(
-                    new_args[i], new_args[i + n_primals]
+        tan_idx = n_primals
+        for i, h in enumerate(params.has_tangent):
+            if not h:
+                continue
+            if is_batched_mask[i] != is_batched_mask[tan_idx]:
+                new_args[i], new_args[tan_idx] = jnp.broadcast_arrays(
+                    new_args[i], new_args[tan_idx]
                 )
+            tan_idx += 1
 
     # VJP: the outputs are batched, so each cotangent must be too, and a
     # differentiated primal needs one row per batch element to receive
@@ -182,10 +186,11 @@ def auto_experimental(
 
     # Determine which primal args need to support a batch dimension
     if params.eval_func == "jacobian_vector_product":
+        tan_batched = iter(is_batched_mask[n_primals:])
         needs_ellipsis = [
-            b_p or b_t
-            for b_p, b_t in zip(
-                is_batched_mask[:n_primals], is_batched_mask[n_primals:], strict=True
+            b_p or (next(tan_batched) if h else False)
+            for b_p, h in zip(
+                is_batched_mask[:n_primals], params.has_tangent, strict=True
             )
         ]
     elif params.eval_func == "vector_jacobian_product":
