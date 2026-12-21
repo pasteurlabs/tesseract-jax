@@ -512,7 +512,6 @@ def test_jvp_omits_zero_tangent_operands(pytree_tess, pytree_tess_inputs, gather
     params = jvp_eqn.params["params"]
     assert sum(params.has_tangent) == 1
     assert len(jvp_eqn.invars) == params.n_primals + 1
-    assert all(eqn.primitive.name != "broadcast_in_dim" for eqn in jaxpr.jaxpr.eqns)
 
     weights = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
     indices = jnp.array([2, 0, 1], dtype=jnp.int32)

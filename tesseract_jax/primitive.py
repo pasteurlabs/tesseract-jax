@@ -234,12 +234,16 @@ def tesseract_dispatch_jvp_rule(
 
     n_primals = params.n_primals
     has_tangent = params.has_tangent
-    deriv_has_tangent = has_tangent
     deriv_has_cotangent = params.has_cotangent
 
     if params.eval_func == "apply":
-        # Compute which primals have non-zero tangents
-        has_tangent = tuple(not isinstance(t, jax._src.ad_util.Zero) for t in tan_args)
+        # Compute which primals have non-zero tangents and pass only the real
+        # tangents to the bind; symbolic-zero slots are omitted and
+        # reconstructed as None via `has_tangent` at the endpoint boundary.
+        tan_args_, has_tangent = _narrow_active_operands(
+            (True,) * len(tan_args), tan_args
+        )
+        deriv_has_tangent = has_tangent
 
         # Raise if a non-symbolic-zero tangent is provided for a non-differentiable input.
         _tangents_for_check = tuple(
@@ -258,11 +262,6 @@ def tesseract_dispatch_jvp_rule(
         for path, val in _flat_tangents.items():
             if val is None:
                 raise _nondiff_input_tangent_error(path)
-        # Differentiating `apply` means differentiating wrt its primals. Pass only
-        # the real tangents to the bind; symbolic-zero slots are omitted and
-        # reconstructed as None via `has_tangent` at the endpoint boundary.
-        tan_args_ = tuple(t for t, h in zip(tan_args, has_tangent, strict=True) if h)
-        deriv_has_tangent = has_tangent
     else:
         # A derivative endpoint is linear in its (co)tangent slots, so its JVP is
         # that same endpoint at the new (co)tangents. Its primals are another
@@ -281,6 +280,7 @@ def tesseract_dispatch_jvp_rule(
                 has_tangent, tan_args[n_primals:]
             )
         else:
+            deriv_has_tangent = has_tangent
             base_has_cotan = params.has_cotangent or (True,) * len(tan_args[n_primals:])
             tan_args_, deriv_has_cotangent = _narrow_active_operands(
                 base_has_cotan, tan_args[n_primals:]
@@ -415,9 +415,11 @@ def tesseract_dispatch_transpose_rule(
         # Transpose a `vector_jacobian_product` back into a
         # `jacobian_vector_product`. The forward VJP bind takes only the real
         # cotangents (``has_cotangent``) as linear operands and returns one output
-        # per differentiated primal (``has_tangent``), so both masks are threaded
-        # through the reverse bind here. The non-differentiable-input check above
-        # is specific to the forward direction and does not apply.
+        # per differentiated primal (``has_tangent``), so the reverse JVP bind
+        # narrows ``has_tangent`` to the live incoming cotangents and clears
+        # ``has_cotangent``, while ``params.has_cotangent`` selects the returned
+        # output slots below. The non-differentiable-input check above is
+        # specific to the forward direction and does not apply.
         has_tangent = params.has_tangent
 
         # ``cotangent`` aligns with the forward VJP's outputs, i.e. the
@@ -425,6 +427,8 @@ def tesseract_dispatch_transpose_rule(
         # narrow ``has_tangent`` to the remaining live tangents so the JVP bind
         # carries only real tangent operands without materializing dense zeros.
         tangents, jvp_has_tangent = _narrow_active_operands(has_tangent, cotangent)
+        if not any(jvp_has_tangent):
+            return (None,) * len(args)
         jvp = tesseract_dispatch_p.bind(
             *primal_args,
             *tangents,
@@ -889,7 +893,7 @@ def _batched_via_jacobian(
         jac_cols,
     )
     # A VJP bind returns a gradient only for each differentiated primal, the
-    # shorter arity abstract_eval declares. ``diff_input_path_to_pos`` is built in
+    # shorter arity abstract_eval declares. ``diff_input_primal_pos`` is built in
     # primal positional order, so ``diff_grads`` is already in that order with the
     # non-diff slots omitted.
     grads = tuple(diff_grads)
