@@ -480,3 +480,86 @@ def test_jacfwd_of_tangent_fn_prunes_like_jacfwd(
             "expected un-jitted jacfwd(f) to request more rows than the "
             "linearized path, since forward-mode DCE does not run eagerly"
         )
+
+
+def test_grad_of_vjp_fn_restricts_jvp_outputs(
+    pytree_tess, pytree_tess_inputs, monkeypatch
+):
+    """Transposing a ``vjp_fn`` requests tangents only for outputs it received.
+
+    ``vjp_fn`` only took a cotangent for ``result``, so its transpose needs only
+    that output's tangent. Un-jitted, no DCE runs to prune the other rows.
+    """
+    inp = jax.tree.map(jnp.asarray, pytree_tess_inputs)
+    x = inp["alpha"]["x"]
+
+    def f(x):
+        return apply_tesseract(pytree_tess, {**inp, "alpha": {**inp["alpha"], "x": x}})[
+            "result"
+        ]
+
+    _primal, vjp_fn = jax.vjp(f, x)
+    ct = jnp.ones(3, dtype=jnp.float32)
+    # d/dc sum(J^T c) = J @ 1; before the spy, so it is not captured
+    expected = jax.jvp(f, (x,), (jnp.ones_like(x),))[1]
+
+    captured: dict[str, Any] = {}
+    orig = pytree_tess.jacobian_vector_product
+
+    def spy(*, inputs, jvp_inputs, jvp_outputs, tangent_vector):
+        captured["jvp_outputs"] = list(jvp_outputs)
+        return orig(
+            inputs=inputs,
+            jvp_inputs=jvp_inputs,
+            jvp_outputs=jvp_outputs,
+            tangent_vector=tangent_vector,
+        )
+
+    monkeypatch.setattr(pytree_tess, "jacobian_vector_product", spy)
+    got = jax.grad(lambda c: vjp_fn(c)[0].sum())(ct)
+
+    np.testing.assert_allclose(got, expected, rtol=1e-5)
+    assert captured["jvp_outputs"] == ["result"], (
+        f"expected only 'result' output tangents, got {captured['jvp_outputs']}"
+    )
+
+
+def test_linear_transpose_of_jvp_restricts_vjp_inputs(
+    pytree_tess, pytree_tess_inputs, monkeypatch
+):
+    """Transposing a JVP wrt one tangent requests only that input's gradient.
+
+    The tangent for ``alpha.y`` is closed over, so it is a constant rather than
+    an operand being transposed, and its gradient would be discarded.
+    """
+    inp = jax.tree.map(jnp.asarray, pytree_tess_inputs)
+    x, y = inp["alpha"]["x"], inp["alpha"]["y"]
+
+    def f(x, y):
+        return apply_tesseract(pytree_tess, {**inp, "alpha": {"x": x, "y": y}})[
+            "result"
+        ]
+
+    ty = jnp.ones_like(y)
+    ct = jnp.ones(3, dtype=jnp.float32)
+    expected = jax.vjp(lambda x: f(x, y), x)[1](ct)[0]
+
+    captured: dict[str, Any] = {}
+    orig = pytree_tess.vector_jacobian_product
+
+    def spy(*, inputs, vjp_inputs, vjp_outputs, cotangent_vector):
+        captured["vjp_inputs"] = list(vjp_inputs)
+        return orig(
+            inputs=inputs,
+            vjp_inputs=vjp_inputs,
+            vjp_outputs=vjp_outputs,
+            cotangent_vector=cotangent_vector,
+        )
+
+    monkeypatch.setattr(pytree_tess, "vector_jacobian_product", spy)
+    (got,) = jax.linear_transpose(lambda tx: jax.jvp(f, (x, y), (tx, ty))[1], x)(ct)
+
+    np.testing.assert_allclose(got, expected, rtol=1e-5)
+    assert captured["vjp_inputs"] == ["alpha.{x}"], (
+        f"expected only 'alpha.{{x}}' gradient, got {captured['vjp_inputs']}"
+    )

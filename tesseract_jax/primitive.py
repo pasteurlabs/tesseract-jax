@@ -426,16 +426,52 @@ def tesseract_dispatch_transpose_rule(
             next(cotan_iter) if h else jnp.zeros_like(p)
             for p, h in zip(primal_args, has_tangent, strict=True)
         )
+        # The forward VJP's linear operands were only the real cotangents, so only
+        # those outputs need a tangent. Request just their rows.
+        has_cotangent = params.has_cotangent or (True,) * len(params.output_avals)
+        output_flat = pytree_to_path_dict(
+            dummy_output_tree(
+                params.output_pytreedef,
+                len(params.output_avals),
+                params.static_output_mask,
+            ),
+            schema_paths=params.client.differentiable_output_paths,
+        )
+        live_output_paths = tuple(
+            path
+            for (path, is_diff), h in zip(
+                output_flat.items(), has_cotangent, strict=True
+            )
+            if h and is_diff is not None
+        )
         jvp = tesseract_dispatch_p.bind(
             *primal_args,
             *tangents,
-            params=params.replace(eval_func="jacobian_vector_product"),
+            params=params.replace(
+                eval_func="jacobian_vector_product",
+                live_output_paths=live_output_paths,
+            ),
         )
-        # The JVP bind returns one output per Tesseract output. The forward VJP's
-        # linear operands were only the real cotangents, so return those slots.
-        has_cotangent = params.has_cotangent or (True,) * len(jvp)
-        cotan_out = [t for t, h in zip(jvp, has_cotangent, strict=True) if h]
+        # The JVP bind returns only the live output positions; pick out the
+        # tangents for the outputs that carried a cotangent.
+        live_positions = live_jvp_output_positions(
+            params.output_pytreedef,
+            len(params.output_avals),
+            params.client.differentiable_output_paths,
+            live_output_paths,
+            params.static_output_mask,
+        )
+        jvp_by_pos = dict(zip(live_positions, jvp, strict=True))
+        cotan_out = [jvp_by_pos[i] for i, h in enumerate(has_cotangent) if h]
         return tuple([None] * len(primal_args) + cotan_out)
+
+    # Only the tangent operands being transposed (UndefinedPrimal) need a gradient.
+    # The rest are constants, e.g. tangents closed over by `jax.linear_transpose`,
+    # and JAX discards any cotangent returned for them.
+    has_tangent = tuple(
+        h and ad.is_undefined_primal(t)
+        for h, t in zip(params.has_tangent, args[n_primals:], strict=True)
+    )
 
     # Raise if a gradient is requested for a non-differentiable input.
     _primal_inputs = unflatten_args(
@@ -451,7 +487,7 @@ def tesseract_dispatch_transpose_rule(
         p for p, m in zip(_flat_inputs, params.static_input_mask, strict=True) if not m
     ]
     _vjp_inputs_with_tangent = [
-        p for p, h in zip(_non_static_paths, params.has_tangent, strict=True) if h
+        p for p, h in zip(_non_static_paths, has_tangent, strict=True) if h
     ]
     for path in _vjp_inputs_with_tangent:
         if _flat_inputs[path] is None:
@@ -477,16 +513,17 @@ def tesseract_dispatch_transpose_rule(
         # JVP's output-side ``live_output_paths`` do not apply to it.
         params=params.replace(
             eval_func="vector_jacobian_product",
+            has_tangent=has_tangent,
             has_cotangent=has_cotangent,
             live_output_paths=None,
         ),
     )
 
-    # The bind returns a cotangent only for each differentiated primal
-    # (has_tangent). Scatter them back into full primal order, leaving None where
-    # no cotangent flows. JAX reads None as a symbolic zero for that operand.
+    # The bind returns a cotangent only for each transposed primal (has_tangent).
+    # Scatter them back into full primal order, leaving None where no cotangent
+    # flows. JAX reads None as a symbolic zero for that operand.
     vjp_iter = iter(vjp)
-    input_cotangents = [next(vjp_iter) if h else None for h in params.has_tangent]
+    input_cotangents = [next(vjp_iter) if h else None for h in has_tangent]
     return tuple([None] * len(primal_args) + input_cotangents)
 
 
